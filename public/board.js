@@ -8,9 +8,9 @@
    Undo rule (fair to other players): a pixel's colour and team go back ONLY if it still belongs to the
    action being undone. If somebody painted over it later, their pixel stays.                           */
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory(require('./raster.js'));
-  else root.Board = factory(root.Raster);
-})(typeof self !== 'undefined' ? self : this, function (Raster) {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./raster.js'), require('./palette.js'));
+  else root.Board = factory(root.Raster, root.Palette);
+})(typeof self !== 'undefined' ? self : this, function (Raster, Palette) {
 
   function create(w, h, bg) {
     return {
@@ -57,8 +57,9 @@
       const changes = [];
       for (const [i, oldColour, oldOwner, oldTeam] of target.redo || []) {
         if (owner[i] !== oldOwner || fb.data[i] !== oldColour || teams[i] !== oldTeam) continue;
-        changes.push([i, fb.data[i], target.colour, teams[i], target.team]);
-        Raster.setPixel(fb, i % fb.w, (i / fb.w) | 0, target.colour);
+        const colour = target.after.has(i) ? target.after.get(i) : target.colour;
+        changes.push([i, fb.data[i], colour, teams[i], target.team]);
+        Raster.setPixel(fb, i % fb.w, (i / fb.w) | 0, colour);
         owner[i] = entry.ref;
         teams[i] = target.team;
       }
@@ -69,20 +70,23 @@
 
     const res = Raster.rasterize(fb, entry, true);
     if (res.error) return res;
-    const changes = [], before = [];
+    const changes = [], before = [], after = new Map();
     const erasing = entry.tool === 'eraser';
     const colour = erasing ? board.bg : entry.c;
     const team = erasing ? -1 : Number.isInteger(entry.tm) && entry.tm >= 0 && entry.tm < 4 ? entry.tm : -1;
-    for (const i of res.idx) {
+    for (let k = 0; k < res.idx.length; k++) {
+      const i = res.idx[k];
       const old = fb.data[i], oldTeam = teams[i];
-      if (old === colour && oldTeam === team) continue;
+      const nextColour = entry.tool === 'smooth' ? Palette.blendIndex(old, entry.c, res.coverage[k]) : colour;
+      if (old === nextColour && oldTeam === team) continue;
       before.push([i, old, owner[i], oldTeam]);
-      changes.push([i, old, colour, oldTeam, team]);
-      if (old !== colour) Raster.setPixel(fb, i % fb.w, (i / fb.w) | 0, colour);
+      changes.push([i, old, nextColour, oldTeam, team]);
+      after.set(i, nextColour);
+      if (old !== nextColour) Raster.setPixel(fb, i % fb.w, (i / fb.w) | 0, nextColour);
       owner[i] = n;
       teams[i] = team;
     }
-    if (before.length) hist.set(n, { before, undone: false, colour, team });
+    if (before.length) hist.set(n, { before, undone: false, colour, team, after });
     return { changes };
   }
 

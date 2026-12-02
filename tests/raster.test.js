@@ -23,6 +23,45 @@ test('Bresenham works in every direction and ends exactly on the end point', () 
     for (let i = 1; i < pts.length; i++) assert(Math.abs(pts[i][0]-pts[i-1][0]) <= 1 && Math.abs(pts[i][1]-pts[i-1][1]) <= 1, 'gap');
   }
 });
+test('Xiaolin Wu line reports deterministic coverage in every octant', () => {
+  const collectCoverage = (x0, y0, x1, y1) => {
+    const points = [];
+    R.wuLine(x0, y0, x1, y1, (x, y, coverage) => points.push([x, y, Number(coverage.toFixed(6))]));
+    return points;
+  };
+  const expected = [[1,1,.5],[2,1,.5],[2,2,.5],[3,2,1],[4,2,.5],[4,3,.5],[5,3,.5]];
+  assert.deepStrictEqual(collectCoverage(1, 1, 5, 3), expected);
+  assert.deepStrictEqual(collectCoverage(5, 3, 1, 1), expected);
+  for (const [x, y] of [[5, 0], [-5, 0], [0, 5], [0, -5], [5, 5], [-5, 5], [5, -5], [-5, -5]]) {
+    const points = collectCoverage(0, 0, x, y);
+    assert(points.length > 0);
+    assert(points.every(([, , coverage]) => coverage > 0 && coverage <= 1));
+  }
+  assert.deepStrictEqual(collectCoverage(2, 3, 2, 3), [[2, 3, 1]]);
+});
+test('Smooth Line rasterization deduplicates covered pixels and preserves the pixel limit', () => {
+  const fb = R.createFB(16, 16, 0);
+  const result = R.rasterize(fb, { tool: 'smooth', pts: [[1, 1], [8, 5]], c: 3, f: 0 });
+  assert(!result.error);
+  assert.strictEqual(result.idx.length, result.coverage.length);
+  assert.strictEqual(new Set(result.idx).size, result.idx.length);
+  assert(result.coverage.every(coverage => coverage > 0 && coverage <= 1));
+  assert(R.normalise({ tool: 'smooth', pts: [[1, 1], [8, 5]], c: 3, f: 0 }, fb, P.NUM).action);
+  assert(R.rasterize(R.createFB(800, 4, 0), { tool: 'smooth', pts: [[0, 1], [799, 1]], c: 3, f: 0 }).error);
+});
+test('palette coverage blending quantizes to a palette colour without framebuffer alpha', () => {
+  assert.strictEqual(P.blendIndex(0, 3, 0), 0);
+  assert.strictEqual(P.blendIndex(0, 3, 1), 3);
+  assert.strictEqual(P.blendIndex(0, 3, .5), 1);
+  assert.throws(() => P.blendIndex(0, 3, 1.1), /Coverage/);
+
+  const fb = R.createFB(8, 8, 0);
+  const result = R.applyAction(fb, { tool: 'smooth', pts: [[1, 1], [5, 3]], c: 3, f: 0 }, P);
+  assert(!result.error);
+  assert(result.changes.some(([, , colour]) => colour === 1));
+  assert(result.changes.some(([, , colour]) => colour === 3));
+  assert(Array.from(fb.data).every(colour => Number.isInteger(colour) && colour < P.NUM));
+});
 test('Pen connects sampled pointer positions without gaps', () => {
   const fb = R.createFB(16, 16, 0);
   const action = { tool: 'pen', pts: [[1, 1], [6, 4], [9, 10]], c: 2, f: 0 };

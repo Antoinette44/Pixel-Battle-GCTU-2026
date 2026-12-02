@@ -9,6 +9,7 @@
   const ICONS = {
     pen: '<path d="m16 4 4 4"/><path d="M4 20l4-.8L19 8a2.8 2.8 0 0 0-4-4L4 15z"/>',
     line: '<path d="M5 19 19 5"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="5" r="2"/>',
+    smooth: '<path d="M5 19 19 5"/><path d="M7 17h.1M10 14h.1M13 11h.1M16 8h.1"/>',
     dda: '<path d="M5 19 19 5"/><path d="M5 15h4v4H5zM9 11h4v4H9zM13 7h4v4h-4zM17 3h4v4h-4z"/>',
     circle: '<circle cx="12" cy="12" r="8"/>',
     polygon: '<path d="m12 3 8 5-2 10-11 2-3-10z"/>',
@@ -424,6 +425,7 @@
     { id: 'polygon', label: 'Polygon', need: 3, hint: 'Tap 3 to 8 corners (scan-line fill).' },
     { id: 'fill',    label: 'Bucket',  need: 1, hint: 'Tap inside an area (queue flood fill).' },
     { id: 'eraser',  label: 'Eraser',  need: 1, hint: 'Tap or drag to erase with a 5-pixel brush.' },
+    { id: 'smooth',  label: 'Smooth Line', need: 2, hint: 'Tap the start, then the end (Xiaolin Wu anti-aliasing).' },
   ];
   const toolDef = () => TOOLS.find(t => t.id === tool);
   const houseRunning = () => ch.mode === 'house' && ch.state === 'running';
@@ -434,7 +436,7 @@
     available.forEach((t) => {
       const b = document.createElement('button');
       b.innerHTML = `${icon(t.id)}<span>${t.label}</span>`;
-      const shortcut = t.id === 'dda' ? '6' : t.id === 'eraser' ? 'E' : TOOLS.filter(item => item.id !== 'dda' && item.id !== 'eraser').indexOf(t) + 1;
+      const shortcut = t.id === 'dda' ? '6' : t.id === 'eraser' ? 'E' : t.id === 'smooth' ? '7' : TOOLS.filter(item => item.id !== 'dda' && item.id !== 'eraser' && item.id !== 'smooth').indexOf(t) + 1;
       b.title = `${t.label} (key ${shortcut})`; b.setAttribute('aria-label', `${t.label} (key ${shortcut})`);
       b.onclick = () => selectTool(t.id);
       b.dataset.id = t.id;
@@ -461,7 +463,7 @@
   function tap(x, y) {
     if (!tool || !Raster.inBounds(fb, x, y)) return;
     if (tool === 'pen' || tool === 'fill' || tool === 'eraser') pts = [[x, y]];
-    else if (tool === 'line' || tool === 'circle') { if (pts.length === 0) pts = [[x, y]]; else pts = [pts[0], [x, y]]; }
+    else if (tool === 'line' || tool === 'smooth' || tool === 'circle') { if (pts.length === 0) pts = [[x, y]]; else pts = [pts[0], [x, y]]; }
     else if (tool === 'polygon') { if (pts.length < Raster.LIMITS.maxPoly) pts.push([x, y]); else toast('A polygon can have at most ' + Raster.LIMITS.maxPoly + ' corners'); }
     updatePreview();
   }
@@ -491,14 +493,18 @@
       if (r.error) setMsg(r.error);
       else {
         let n = 0, outside = 0;
-        for (const i of r.idx) {
+        for (let k = 0; k < r.idx.length; k++) {
+          const i = r.idx[k];
+          const proposedColour = a.tool === 'smooth' ? Palette.blendIndex(fb.data[i], a.c, r.coverage[k]) : a.c;
           const changes = a.tool === 'eraser'
             ? fb.data[i] !== BG || pixelTeams[i] !== -1
-            : fb.data[i] !== a.c || pixelTeams[i] !== myTeam;
+            : fb.data[i] !== proposedColour || pixelTeams[i] !== myTeam;
           if (a.tool === 'eraser' && zonesOn && Board.zoneTeam(SIZE, i % SIZE, (i / SIZE) | 0) !== myTeam) outside++;
           if (!changes) continue;
           if (a.tool === 'eraser') plotRGBA(prevImg, i % SIZE, (i / SIZE) | 0, [190, 50, 50], 150);
-          else if (fb.data[i] !== a.c) plot(i % SIZE, (i / SIZE) | 0);
+          else if (a.tool === 'smooth' && fb.data[i] !== proposedColour)
+            plotRGBA(prevImg, i % SIZE, (i / SIZE) | 0, COLOURS[proposedColour].rgb, 255);
+          else if (a.tool !== 'smooth' && fb.data[i] !== a.c) plot(i % SIZE, (i / SIZE) | 0);
           n++;
           if (a.tool !== 'eraser' && zonesOn && Board.zoneTeam(SIZE, i % SIZE, (i / SIZE) | 0) !== myTeam) outside++;
         }
@@ -552,6 +558,7 @@
     if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) return;
     if (e.key >= '1' && e.key <= '5') selectTool(TOOLS.filter(t => t.id !== 'dda')[+e.key - 1].id);
     else if (e.key === '6' && houseRunning()) selectTool('dda');
+    else if (e.key === '7') selectTool('smooth');
     else if (e.key === 'Enter') place();
     else if (e.key.toLowerCase() === 'e') selectTool('eraser');
     else if (e.key === 'Escape') cancelAction();
@@ -1124,7 +1131,7 @@
   /* ---------------- first-time onboarding ---------------- */
   const TOUR_STEPS = [
     { target: '#stage', title: 'Shared drawing canvas', text: 'This is the shared canvas. Every pixel you place appears here for all players.' },
-    { target: '#tools', title: 'Drawing tools', text: 'Choose Pen, Line, Circle, Polygon or Paint Bucket. The pen also supports connected drag strokes.' },
+    { target: '#tools', title: 'Drawing tools', text: 'Choose Pen, Line, Smooth Line, Circle, Polygon or Paint Bucket. The pen also supports connected drag strokes.' },
     { target: '#palette', title: '16-color palette', text: 'Select a color here. Its HSB, RGB and HEX values are shown just below the palette.' },
     { target: '#cooldown', title: 'Five-second cooldown', text: 'Each drawing action starts a five-second countdown. The bar and disabled controls show when you can draw again.' },
     { target: '#score', title: 'Live team scoreboard', text: 'Each score counts pixels owned by that team, whatever drawing colour was used, including replacements.' },

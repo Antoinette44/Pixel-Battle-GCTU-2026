@@ -1,6 +1,8 @@
 /* Unit tests for undo (public/board.js). Run with:  npm test */
 const assert = require('assert');
 const B = require('../public/board.js');
+const P = require('../public/palette.js');
+const R = require('../public/raster.js');
 let passed = 0;
 const test = (name, fn) => { fn(); passed++; console.log('  ok  ' + name); };
 const px = (x, y, c) => ({ tool: 'pen', pts: [[x, y]], c, f: 0 });
@@ -59,6 +61,31 @@ test('pixel team ownership is independent of colour and survives undo/redo', () 
   B.apply(b, { tool: 'redo', ref: 1 }, 3);
   assert.strictEqual(b.fb.data[i], 3);
   assert.strictEqual(b.teams[i], 1);
+});
+
+test('Smooth Line quantizes each pixel and preserves per-pixel colours through undo, redo and replay', () => {
+  const b = B.create(16, 16, 0);
+  const action = { tool: 'smooth', pts: [[2, 2], [10, 7]], c: 3, f: 0, tm: 2 };
+  const raster = R.rasterize(b.fb, action, true);
+  const expected = raster.idx.map((i, k) => [i, 0, P.blendIndex(0, action.c, raster.coverage[k]), -1, action.tm]);
+  const applied = B.apply(b, action, 0);
+  assert.deepStrictEqual(applied.changes, expected);
+  assert(raster.idx.every(i => b.teams[i] === action.tm), 'every covered pixel belongs to the drawing team');
+  assert(raster.idx.some(i => b.fb.data[i] !== action.c), 'edge pixels use their coverage-quantized colours');
+  const drawn = Array.from(b.fb.data);
+
+  const undone = B.apply(b, { tool: 'undo', ref: 0 }, 1);
+  assert.strictEqual(undone.changes.length, raster.idx.length);
+  assert(b.fb.data.every(colour => colour === 0));
+  assert(b.teams.every(team => team === -1));
+  const redone = B.apply(b, { tool: 'redo', ref: 0 }, 2);
+  assert.deepStrictEqual(Array.from(b.fb.data), drawn);
+  assert.deepStrictEqual(redone.changes.map(change => change[2]), applied.changes.map(change => change[2]));
+
+  const replay = B.create(16, 16, 0);
+  [action, { tool: 'undo', ref: 0 }, { tool: 'redo', ref: 0 }].forEach((entry, n) => assert(!B.apply(replay, entry, n).error));
+  assert.deepStrictEqual(Array.from(replay.fb.data), drawn);
+  assert.deepStrictEqual(Array.from(replay.teams), Array.from(b.teams));
 });
 
 test('same-colour bucket fill can claim and undo team ownership', () => {

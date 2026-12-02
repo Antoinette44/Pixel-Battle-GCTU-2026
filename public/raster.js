@@ -65,6 +65,47 @@
     }
   }
 
+  /* ---------------- Xiaolin Wu anti-aliased line ---------------- */
+  function wuLine(x0, y0, x1, y1, plot) {
+    if (x0 === x1 && y0 === y1) { plot(x0, y0, 1); return; }
+    const steep = Math.abs(y1 - y0) > Math.abs(x1 - x0);
+    if (steep) { [x0, y0] = [y0, x0]; [x1, y1] = [y1, x1]; }
+    if (x0 > x1) { [x0, x1] = [x1, x0]; [y0, y1] = [y1, y0]; }
+
+    const dx = x1 - x0, gradient = (y1 - y0) / dx;
+    const fraction = x => x - Math.floor(x);
+    const reverseFraction = x => 1 - fraction(x);
+    const emit = (x, y, coverage) => {
+      if (coverage > 0) plot(steep ? y : x, steep ? x : y, coverage);
+    };
+    const endpoint = (x, y, gap) => {
+      const intery = y + gradient * (x - x0);
+      const lower = Math.floor(intery), frac = fraction(intery);
+      emit(x, lower, reverseFraction(intery) * gap);
+      emit(x, lower + 1, frac * gap);
+      return intery;
+    };
+
+    const xStart = Math.floor(x0 + 0.5);
+    let intery = endpoint(xStart, y0, reverseFraction(x0 + 0.5));
+    const xEnd = Math.floor(x1 + 0.5);
+    const yEnd = y1 + gradient * (xEnd - x1);
+    const endIntery = yEnd;
+    const startIntery = intery;
+    const startX = xStart, endX = xEnd;
+    intery = startIntery + gradient;
+    for (let x = startX + 1; x < endX; x++) {
+      const lower = Math.floor(intery), frac = fraction(intery);
+      emit(x, lower, reverseFraction(intery));
+      emit(x, lower + 1, frac);
+      intery += gradient;
+    }
+    const endGap = fraction(x1 + 0.5);
+    const endLower = Math.floor(endIntery), endFraction = fraction(endIntery);
+    emit(endX, endLower, reverseFraction(endIntery) * endGap);
+    emit(endX, endLower + 1, endFraction * endGap);
+  }
+
   /* ---------------- Midpoint circle (slide 17) ---------------- */
   // Emits the points of the FIRST OCTANT only: (0,r) ... until x >= y.
   function midpointCircle(r, emit, trace) {
@@ -143,7 +184,7 @@
   }
 
   /* ---------------- Actions ----------------
-     action = { tool: 'pen'|'line'|'dda'|'circle'|'polygon'|'fill'|'eraser', pts: [[x,y],...], c: colourIndex, f: 0|1 }
+     action = { tool: 'pen'|'line'|'dda'|'smooth'|'circle'|'polygon'|'fill'|'eraser', pts: [[x,y],...], c: colourIndex, f: 0|1 }
        pen     1..700 points (connected with Bresenham)
        eraser  1..700 points (connected with Bresenham, fixed 5-pixel circular brush)
        line    2 points (start, end)
@@ -152,7 +193,7 @@
        polygon 3..8 points (scan-line filled + Bresenham outline)
        fill    1 point (seed)                                                               */
   const ERASER_RADIUS = 2;
-  const NEED = { pen: [1, LIMITS.maxPathPoints], eraser: [1, LIMITS.maxPathPoints], line: [2, 2], dda: [2, 2], circle: [2, 2], polygon: [3, LIMITS.maxPoly], fill: [1, 1] };
+  const NEED = { pen: [1, LIMITS.maxPathPoints], eraser: [1, LIMITS.maxPathPoints], line: [2, 2], dda: [2, 2], smooth: [2, 2], circle: [2, 2], polygon: [3, LIMITS.maxPoly], fill: [1, 1] };
 
   // Checks a raw (untrusted) action and returns a clean copy, or { error }.
   function normalise(a, fb, numColours) {
@@ -176,10 +217,17 @@
     const w = fb.w;
     const marks = new Uint8Array(fb.w * fb.h);
     const idx = [];
+    const coverageByIndex = new Map();
     const plot = (x, y) => {
       if (!inBounds(fb, x, y)) return;
       const i = y * w + x;
       if (!marks[i]) { marks[i] = 1; idx.push(i); }
+    };
+    const plotCoverage = (x, y, coverage) => {
+      if (!inBounds(fb, x, y) || coverage <= 0) return;
+      const i = y * w + x;
+      const value = Math.min(1, coverage);
+      coverageByIndex.set(i, Math.max(coverageByIndex.get(i) || 0, value));
     };
     const p = a.pts;
     switch (a.tool) {
@@ -202,6 +250,8 @@
         bresenham(p[0][0], p[0][1], p[1][0], p[1][1], plot); break;
       case 'dda':
         dda(p[0][0], p[0][1], p[1][0], p[1][1], plot); break;
+      case 'smooth':
+        wuLine(p[0][0], p[0][1], p[1][0], p[1][1], plotCoverage); break;
       case 'circle': {
         const r = Math.round(Math.hypot(p[1][0] - p[0][0], p[1][1] - p[0][1]));
         if (r < 1) return { error: 'Circle radius must be at least 1' };
@@ -222,25 +272,34 @@
       }
       default: return { error: 'Unknown tool' };
     }
+    if (a.tool === 'smooth') {
+      const entries = Array.from(coverageByIndex.entries());
+      if (entries.length > LIMITS.maxPixels) return { error: 'Too big: ' + entries.length + ' pixels (max ' + LIMITS.maxPixels + ')' };
+      return { idx: entries.map(([i]) => i), coverage: entries.map(([, value]) => value) };
+    }
     if (idx.length > LIMITS.maxPixels) return { error: 'Too big: ' + idx.length + ' pixels (max ' + LIMITS.maxPixels + ')' };
     return { idx };
   }
 
   // Applies an action to the frame buffer. Returns { changes: [[index, oldColour], ...] } or { error }.
-  function applyAction(fb, a) {
+  function applyAction(fb, a, palette) {
     const r = rasterize(fb, a);
     if (r.error) return r;
+    if (a.tool === 'smooth' && (!palette || typeof palette.blendIndex !== 'function'))
+      return { error: 'Palette is required to apply Smooth Line' };
     const changes = [];
-    for (const i of r.idx) {
+    for (let k = 0; k < r.idx.length; k++) {
+      const i = r.idx[k];
       const old = fb.data[i];
-      if (old !== a.c) {
-        changes.push([i, old]);
-        setPixel(fb, i % fb.w, (i / fb.w) | 0, a.c);
+      const colour = a.tool === 'smooth' ? palette.blendIndex(old, a.c, r.coverage[k]) : a.c;
+      if (old !== colour) {
+        changes.push(a.tool === 'smooth' ? [i, old, colour] : [i, old]);
+        setPixel(fb, i % fb.w, (i / fb.w) | 0, colour);
       }
     }
     return { changes };
   }
 
-  return { LIMITS, ERASER_RADIUS, createFB, getPixel, setPixel, inBounds, dda, bresenham, midpointCircle, circle,
+  return { LIMITS, ERASER_RADIUS, createFB, getPixel, setPixel, inBounds, dda, bresenham, wuLine, midpointCircle, circle,
            fillPolygon, floodFill, normalise, rasterize, applyAction };
 });

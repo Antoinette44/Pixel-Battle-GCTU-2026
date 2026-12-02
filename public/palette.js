@@ -71,5 +71,25 @@
   });
   const TEAMS = TEAM_DESIGN.map((t, i) => ({ id: i, name: t[0], colour: 16 + i }));
 
-  return { hsbToRgb, rgbToHsb, toHex, COLOURS, TEAMS, BG: 0, NUM: COLOURS.length };
+  function nearestIndex(rgb) {
+    if (!Array.isArray(rgb) || rgb.length !== 3 || rgb.some(v => !Number.isFinite(v) || v < 0 || v > 255))
+      throw new RangeError('RGB colour must contain three channels between 0 and 255');
+    let bestIndex = -1, bestDistance = Infinity;
+    for (const colour of COLOURS) {
+      const distance = colour.rgb.reduce((sum, channel, i) => sum + (channel - rgb[i]) ** 2, 0);
+      if (distance < bestDistance) { bestDistance = distance; bestIndex = colour.index; }
+    }
+    return bestIndex;
+  }
+
+  function blendIndex(background, foreground, coverage) {
+    if (!COLOURS[background] || !COLOURS[foreground]) throw new RangeError('Colour index is outside the palette');
+    if (!Number.isFinite(coverage) || coverage < 0 || coverage > 1) throw new RangeError('Coverage must be between 0 and 1');
+    if (coverage === 0) return background;
+    if (coverage === 1) return foreground;
+    const from = COLOURS[background].rgb, to = COLOURS[foreground].rgb;
+    return nearestIndex(from.map((channel, i) => Math.round(channel + (to[i] - channel) * coverage)));
+  }
+
+  return { hsbToRgb, rgbToHsb, toHex, nearestIndex, blendIndex, COLOURS, TEAMS, BG: 0, NUM: COLOURS.length };
 });

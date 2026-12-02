@@ -43,6 +43,9 @@ const recount = (owners) => P.TEAMS.map(t => owners.filter(team => team === t.id
     // ---- team stays with the session ----
     const a2 = await client('Ann', 3, 'id-ann-0001');
     assert.strictEqual(a2.init.team, 0); ok('a reconnecting player keeps the team the server stored (client asked for 3)');
+    a2.act({ tool: 'smooth', pts: [[60, 22], [70, 22]], c: red, f: 0 });
+    assert.match((await a2.next('rej')).reason, /own team zone/);
+    ok('Smooth Line is refused when antialiased coverage crosses the team-zone boundary');
     // ---- bucket fill is clipped to the zone ----
     await sleep(250);
     a2.act({ tool: 'fill', pts: [[5, 5]], c: red, f: 0 });

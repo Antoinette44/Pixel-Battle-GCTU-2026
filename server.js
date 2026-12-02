@@ -547,9 +547,11 @@ wss.on('connection', (ws, req) => {
       if (dry.error) return send(ws, { t: 'rej', seq: m.seq, reason: dry.error, wait: 0 });
       if (ZONES && a.tool !== 'fill' && dry.idx.some(i => B.zoneTeam(SIZE, i % SIZE, (i / SIZE) | 0) !== team))
         return send(ws, { t: 'rej', seq: m.seq, reason: 'You can only draw inside your own team zone', wait: 0 });
-      const changesPixel = i => a.tool === 'eraser'
-        ? board.fb.data[i] !== P.BG || board.teams[i] !== -1
-        : board.fb.data[i] !== a.c || board.teams[i] !== team;
+      const changesPixel = (i, k) => {
+        if (a.tool === 'eraser') return board.fb.data[i] !== P.BG || board.teams[i] !== -1;
+        const colour = a.tool === 'smooth' ? P.blendIndex(board.fb.data[i], a.c, dry.coverage[k]) : a.c;
+        return board.fb.data[i] !== colour || board.teams[i] !== team;
+      };
       if (!dry.idx.some(changesPixel)) return send(ws, { t: 'rej', seq: m.seq, reason: 'Nothing would change', wait: 0 });
 
       const n = log.length, key = playerKey(ws.player.id);
@@ -569,6 +571,7 @@ wss.on('connection', (ws, req) => {
 
       const update = { t: 'px', n, ts: now, p: entry.p, tm: entry.tm, tool: a.tool, c: a.c,
         idx: res.changes.map(ch => ch[0]), teams: res.changes.map(ch => ch[4]) };
+      if (a.tool === 'smooth') update.cols = res.changes.map(ch => ch[2]);
       if (ch.mode !== 'house') update.sc = scores;
       broadcast(update);
       if (ch.mode === 'house') {

@@ -5,6 +5,7 @@ const { spawn, spawnSync } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path'), http = require('http');
 const WebSocket = require('ws');
 const P = require('../public/palette.js');
+const B = require('../public/board.js');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-'));
 const PORT = 3200 + Math.floor(Math.random() * 500);
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -50,6 +51,14 @@ function client(name, team, options = {}) {
       }
     });
     c.next = async (t) => { for (let i = 0; i < 100; i++) { const k = c.msgs.findIndex(m => m.t === t); if (k >= 0) return c.msgs.splice(k, 1)[0]; await sleep(20); } throw new Error('timeout waiting for ' + t); };
+    c.nextActionResponse = async (seq) => {
+      for (let i = 0; i < 100; i++) {
+        const k = c.msgs.findIndex(m => m.seq === seq && (m.t === 'ok' || m.t === 'rej'));
+        if (k >= 0) return c.msgs.splice(k, 1)[0];
+        await sleep(20);
+      }
+      throw new Error('timeout waiting for action response ' + seq);
+    };
     c.send = (o) => ws.send(JSON.stringify(o));
   });
 }
@@ -228,11 +237,34 @@ const recount = (owners) => P.TEAMS.map(t => owners.filter(team => team === t.id
 
     // draw something that stays, then restart the server
     await sleep(350);
-    a.send({ t: 'act', seq: 7, tool: 'circle', pts: [[60, 60], [66, 60]], c: P.TEAMS[0].colour, f: 1 }); await a.next('ok');
+    const smoothAction = { tool: 'smooth', pts: [[10, 20], [28, 25]], c: paletteColour, f: 0, tm: 0 };
+    const smoothExpectedBoard = B.create(128, 128, P.BG);
+    smoothExpectedBoard.fb.data.set(Array.from(b.grid, value => parseInt(value, 36)));
+    smoothExpectedBoard.teams.set(b.teams);
+    const smoothExpected = B.apply(smoothExpectedBoard, smoothAction, 0);
+    b.msgs.length = 0; late.msgs.length = 0;
+    a.send({ t: 'act', seq: 7, tool: 'smooth', pts: smoothAction.pts, c: smoothAction.c, f: smoothAction.f });
+    const smoothAck = await a.nextActionResponse(7);
+    assert.strictEqual(smoothAck.t, 'ok', 'the server must accept Smooth Line instead of rejecting it: ' + smoothAck.reason);
+    const smoothUpdate = await b.next('px');
+    const lateSmoothUpdate = await late.next('px');
+    assert.strictEqual(smoothAck.pixels, smoothExpected.changes.length);
+    assert.strictEqual(smoothUpdate.tool, 'smooth');
+    assert.deepStrictEqual(smoothUpdate.idx, smoothExpected.changes.map(change => change[0]));
+    assert.deepStrictEqual(smoothUpdate.cols, smoothExpected.changes.map(change => change[2]));
+    assert.deepStrictEqual(smoothUpdate.teams, smoothExpected.changes.map(change => change[4]));
+    assert.deepStrictEqual(lateSmoothUpdate.cols, smoothUpdate.cols);
+    assert.strictEqual(b.grid, late.grid, 'all observers must render the same per-pixel colours');
+    assert.deepStrictEqual(b.scores, recount(b.teams), 'Smooth Line scores must match per-pixel ownership');
+    assert(new Set(smoothUpdate.cols).size > 1, 'coverage should produce more than one quantized palette colour');
+    console.log('  ok  Smooth Line broadcasts identical per-pixel colours and team ownership to multiplayer clients');
+
     await sleep(350);
-    a.send({ t: 'act', seq: 8, tool: 'polygon', pts: [[90, 90], [100, 90], [95, 100]], c: P.TEAMS[1].colour, f: 0 }); await a.next('ok');
+    a.send({ t: 'act', seq: 8, tool: 'circle', pts: [[60, 60], [66, 60]], c: P.TEAMS[0].colour, f: 1 }); await a.next('ok');
     await sleep(350);
-    a.send({ t: 'undo', seq: 9 }); await a.next('undone');                        // undo the polygon
+    a.send({ t: 'act', seq: 9, tool: 'polygon', pts: [[90, 90], [100, 90], [95, 100]], c: P.TEAMS[1].colour, f: 0 }); await a.next('ok');
+    await sleep(350);
+    a.send({ t: 'undo', seq: 10 }); await a.next('undone');                       // undo the polygon
     const before = await client('Check1', 3);
     assert.deepStrictEqual(before.scores, recount(before.teams), 'scoreboard must equal a recount of pixel team ownership');
     console.log('  ok  scoreboard equals a recount of the canvas');
@@ -246,11 +278,11 @@ const recount = (owners) => P.TEAMS.map(t => owners.filter(team => team === t.id
     console.log('  ok  after a restart the canvas and scores are rebuilt identically (undo/redo included)');
 
     // the logged undo entries must replay to the same picture in the browser code
-    const B = require('../public/board.js');
     const log = JSON.parse((await get('/api/log')).body).log;
     const rb = B.create(128, 128, 0); log.forEach((e, n) => assert(!B.apply(rb, e, n).error));
     assert.strictEqual(Array.from(rb.fb.data, v => v.toString(36)).join(''), after.grid);
     assert(log.some(e => e.tool === 'undo'));
+    assert(log.some(e => e.tool === 'smooth'));
     assert(log.every(e => !('id' in e)), 'the secret player id must not be in the public log');
     assert(log.some(e => e.tool === 'redo'));
     console.log('  ok  replaying /api/log (with undo/redo entries) equals the live canvas; no secret ids leak');
