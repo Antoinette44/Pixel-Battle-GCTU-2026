@@ -254,6 +254,14 @@ Run the main test suite:
 npm test
 ```
 
+Run the local WebSocket load test with the default 50 players and 30 seconds, or pass custom values:
+
+```bash
+node scripts/load-test.js 50 30
+```
+
+The script only connects to loopback addresses and sends drawing actions. Use an isolated local server and `DATA_DIR` if you do not want to change an existing game's canvas or action log. Set `PIXEL_BATTLE_URL` to select a different localhost port.
+
 Additional test files include:
 
 ```bash
