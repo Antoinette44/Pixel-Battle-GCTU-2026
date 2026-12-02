@@ -102,6 +102,14 @@ main { display:flex; gap:16px; padding:0 18px 20px; min-width:0; max-width:1680p
 .zctl { display:flex; gap:6px; align-items:center; margin-left:auto; }
 #hud button { padding:2px 10px; min-width:38px; min-height:32px; }
 #zpct { min-width:40px; text-align:right; font-weight:700; }
+.heat-toggle.on { background:var(--acc); border-color:var(--primary); color:var(--primary); font-weight:700; }
+.heat-legend { display:flex; flex-wrap:wrap; gap:4px 10px; align-items:center; font-size:10px; line-height:1.2; }
+.heat-legend span { display:inline-flex; align-items:center; gap:4px; white-space:nowrap; }
+.heat-legend i { width:10px; height:10px; border:1px solid #36454f66; border-radius:2px; }
+.heat-blue { background:#00f; }
+.heat-green { background:#0f0; }
+.heat-yellow { background:#ff0; }
+.heat-red { background:#f00; }
 
 #panel { flex:0 0 350px; display:flex; flex-direction:column; gap:12px; padding:16px; background:var(--card); border:1px solid var(--line); border-radius:14px; box-shadow:var(--shadow); }
 .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }

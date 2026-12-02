@@ -120,6 +120,7 @@
       <div id="canvasScrollSpace">
         <div id="world">
           <canvas id="base" width="128" height="128"></canvas>
+          <canvas id="activity" class="hidden" width="128" height="128" aria-hidden="true"></canvas>
           <canvas id="prev" width="128" height="128"></canvas>
           <div id="zones" aria-hidden="true"></div>
           <div id="hover"></div>
@@ -149,6 +150,13 @@
         <button id="zout" type="button" title="Zoom out" aria-label="Zoom out">&minus;</button>
         <button id="zfit" type="button" title="Fit to screen" aria-label="Fit board to screen">Fit</button>
       </span>
+      <button id="heatToggle" class="heat-toggle" type="button" aria-pressed="false" title="Show drawing activity">Heat Map</button>
+      <div id="heatLegend" class="heat-legend hidden" role="img" aria-label="Activity per pixel: blue is low, green moderate, yellow high, red very high">
+        <span><i class="heat-blue"></i>Low · 1</span>
+        <span><i class="heat-green"></i>Moderate · 4</span>
+        <span><i class="heat-yellow"></i>High · 8</span>
+        <span><i class="heat-red"></i>Very high · 16+</span>
+      </div>
     </div>
   </div>
 
@@ -251,6 +259,7 @@
 <script src="palette.js"></script>
 <script src="raster.js"></script>
 <script src="board.js"></script>
+<script src="activity.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

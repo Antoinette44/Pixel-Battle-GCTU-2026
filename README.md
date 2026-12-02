@@ -97,6 +97,7 @@ Team colours are also available in the palette.
 - Server-managed five-second drawing cooldown.
 - Team ownership scoring.
 - Live scoreboard.
+- Toggleable HSB activity heat map across the full battlefield.
 - Undo and redo.
 - Eraser tool.
 - Action history and time-lapse replay.

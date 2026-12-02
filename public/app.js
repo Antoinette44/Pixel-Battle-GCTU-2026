@@ -48,17 +48,100 @@
   }
 
   const baseCtx = $('base').getContext('2d');
+  const activityCanvas = $('activity'), activityCtx = activityCanvas.getContext('2d');
   const prevCtx = $('prev').getContext('2d');
   const minimap = $('minimap'), minimapCtx = minimap.getContext('2d');
   const minimapImg = minimapCtx.createImageData(minimap.width, minimap.height);
   let minimapQueued = false;
   let baseImg = baseCtx.createImageData(SIZE, SIZE);
+  let activityImg = activityCtx.createImageData(SIZE, SIZE);
   let prevImg = prevCtx.createImageData(SIZE, SIZE);
+  let heatEnabled = false, activityState = null, activityLoading = false, activityLoadId = 0;
+  const activityPending = [], activityDirty = new Set();
+  let activityRenderQueued = false;
 
   /* ---------------- screen-level pixel writing (RGBA) ---------------- */
   function plotRGBA(img, x, y, rgb, a) {
     const o = (y * img.width + x) * 4;
     img.data[o] = rgb[0]; img.data[o + 1] = rgb[1]; img.data[o + 2] = rgb[2]; img.data[o + 3] = a;
+  }
+  function paintActivityPixel(i) {
+    const colour = Activity.colourForCount(activityState.counts[i]);
+    if (colour) plotRGBA(activityImg, i % SIZE, (i / SIZE) | 0, colour, 255);
+  }
+  function renderActivityAll() {
+    if (!activityState || !heatEnabled) return;
+    activityImg.data.fill(0);
+    for (let i = 0; i < activityState.counts.length; i++) paintActivityPixel(i);
+    activityCtx.putImageData(activityImg, 0, 0);
+  }
+  function drawActivityUpdates() {
+    activityRenderQueued = false;
+    if (!heatEnabled || !activityState) { activityDirty.clear(); return; }
+    for (const i of activityDirty) paintActivityPixel(i);
+    activityDirty.clear();
+    activityCtx.putImageData(activityImg, 0, 0);
+  }
+  function queueActivityRender(indices) {
+    if (!heatEnabled) return;
+    for (const i of indices) activityDirty.add(i);
+    if (!activityRenderQueued && activityDirty.size) {
+      activityRenderQueued = true;
+      requestAnimationFrame(drawActivityUpdates);
+    }
+  }
+  function invalidateActivity() {
+    activityLoadId++;
+    activityLoading = false;
+    activityState = null;
+    activityPending.length = 0;
+    activityDirty.clear();
+    activityImg.data.fill(0);
+    activityCtx.clearRect(0, 0, activityCanvas.width, activityCanvas.height);
+    activityCanvas.classList.toggle('hidden', !heatEnabled);
+  }
+  async function loadActivityHistory() {
+    if (activityLoading || !joinedSession) return;
+    const loadId = ++activityLoadId;
+    activityLoading = true;
+    activityPending.length = 0;
+    try {
+      const response = await fetch('/api/log', { cache: 'no-store' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json();
+      if (loadId !== activityLoadId) return;
+      if (data.size !== SIZE || !Array.isArray(data.log)) throw new Error('The action log has an unexpected format');
+      const state = Activity.rebuild(SIZE, data.log);
+      for (const message of activityPending) {
+        const result = Activity.applyLive(state, message);
+        if (result.status === 'gap') throw new Error('Live actions arrived out of sequence');
+      }
+      activityState = state;
+      activityPending.length = 0;
+      if (heatEnabled) renderActivityAll();
+    } catch (error) {
+      if (loadId === activityLoadId) {
+        activityState = null;
+        activityPending.length = 0;
+        toast(`Could not load the activity heat map: ${error.message}`);
+      }
+    } finally {
+      if (loadId === activityLoadId) activityLoading = false;
+    }
+  }
+  function updateActivity(message) {
+    if (activityLoading) {
+      activityPending.push(message);
+      return;
+    }
+    if (!activityState) return;
+    const result = Activity.applyLive(activityState, message);
+    if (result.status === 'gap') {
+      invalidateActivity();
+      if (heatEnabled) loadActivityHistory();
+      return;
+    }
+    if (result.status === 'applied') queueActivityRender(result.indices);
   }
   function paintIndex(i, c) { plotRGBA(baseImg, i % SIZE, (i / SIZE) | 0, COLOURS[c].rgb, 255); }
   function renderAll() {
@@ -68,11 +151,11 @@
   }
   function setSize(n) {
     SIZE = n;
-    for (const id of ['base', 'prev']) { $(id).width = n; $(id).height = n; $(id).style.width = n + 'px'; $(id).style.height = n + 'px'; }
+    for (const id of ['base', 'activity', 'prev']) { $(id).width = n; $(id).height = n; $(id).style.width = n + 'px'; $(id).style.height = n + 'px'; }
     $('world').style.width = n + 'px'; $('world').style.height = n + 'px';
     fb = Raster.createFB(n, n, BG);
     pixelTeams = new Int8Array(n * n).fill(-1);
-    baseImg = baseCtx.createImageData(n, n); prevImg = prevCtx.createImageData(n, n);
+    baseImg = baseCtx.createImageData(n, n); activityImg = activityCtx.createImageData(n, n); prevImg = prevCtx.createImageData(n, n);
     buildZones();
     fitView();
   }
@@ -535,6 +618,19 @@
   }
 
   const cancelAction = () => { pts = []; updatePreview(); };
+  $('heatToggle').onclick = () => {
+    heatEnabled = !heatEnabled;
+    $('heatToggle').setAttribute('aria-pressed', String(heatEnabled));
+    $('heatToggle').classList.toggle('on', heatEnabled);
+    $('heatLegend').classList.toggle('hidden', !heatEnabled);
+    activityCanvas.classList.toggle('hidden', !heatEnabled);
+    if (heatEnabled) {
+      if (activityState) renderActivityAll();
+      else loadActivityHistory();
+    } else {
+      activityDirty.clear();
+    }
+  };
   $('undoPt').onclick = () => { pts.pop(); updatePreview(); };
   $('undoAction').onclick = () => {
     if (!connected || undoLeft < 1) return;
@@ -649,6 +745,7 @@
     };
     socket.onclose = (event) => {
       if (ws !== socket) return;
+      invalidateActivity();
       hostWatchAuthorized = false;
       hostHouseScores = null;
       renderHostHouseScores();
@@ -697,6 +794,7 @@
         showStep(0);
         setStatus(false, 'session expired');
       } else if (m.t === 'left') {
+        invalidateActivity();
         reconnectEnabled = false;
         restoringSession = false;
         joinedSession = false;
@@ -708,6 +806,7 @@
         showStep(0);
         setStatus(false, 'not joined');
       } else if (m.t === 'init') {
+        invalidateActivity();
         const wasRestoring = restoringSession;
         if (m.size !== SIZE) setSize(m.size);
         for (let i = 0; i < m.grid.length; i++) fb.data[i] = parseInt(m.grid[i], 36);
@@ -729,6 +828,7 @@
         $('joinBtn').disabled = false;
         applyChallenge(m.ch);
         setStatus(true, 'live'); updatePreview();
+        if (heatEnabled) loadActivityHistory();
         if (!wasRestoring) maybeStartTour();
       } else if (m.t === 'px') {
         m.idx.forEach((i, k) => {
@@ -738,12 +838,14 @@
         });
         baseCtx.putImageData(baseImg, 0, 0);
         requestMinimap();
+        updateActivity(m);
         if (Array.isArray(m.sc)) { scores = m.sc; renderScores(); }
         $('actions').textContent = m.n + 1;
         if (pts.length) updatePreview();
       } else if (m.t === 'online') {
         $('online').textContent = m.n;
       } else if (m.t === 'reset') {
+        invalidateActivity();
         // new battle: drop everything local that belonged to the old one (the 'init' that follows carries the blank canvas)
         pts = []; undoLeft = 0; redoLeft = 0; pixelTeams.fill(-1);      // (seq is NOT reset: the server rejects out-of-order sequence numbers)
         rpStop(); rp.log = []; rpReset(); rpDraw();
