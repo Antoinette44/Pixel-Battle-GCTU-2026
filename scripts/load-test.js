@@ -1,5 +1,5 @@
 /* Local WebSocket load test for Pixel Battle.
-   Usage: node scripts/load-test.js [players=50] [seconds=30]
+   Usage: node scripts/load-test.js [players=50] [seconds=30] [binary|legacy]
    Env:   PIXEL_BATTLE_URL=ws://localhost:4000 (loopback only)
    The test writes drawing actions to its target server. Use an isolated DATA_DIR
    if you do not want to change the board/log of an existing local game. */
@@ -8,9 +8,11 @@
 const WebSocket = require('ws');
 const { randomUUID } = require('crypto');
 const { performance } = require('perf_hooks');
+const PxCodec = require('../public/px-codec.js');
 
 const DEFAULT_URL = 'ws://localhost:4000';
 const CONNECT_TIMEOUT_MS = 10000;
+const NEGOTIATION_TIMEOUT_MS = 5000;
 const RESPONSE_TIMEOUT_MS = 15000;
 const CLOSE_TIMEOUT_MS = 5000;
 const MAX_TIMING_SAMPLES = 20000;
@@ -28,9 +30,12 @@ function positiveInteger(value, fallback, label, max) {
 
 function readOptions() {
   const args = process.argv.slice(2);
-  if (args.length > 2) throw new Error('Usage: node scripts/load-test.js [players=50] [seconds=30]');
+  if (args.length > 3) throw new Error('Usage: node scripts/load-test.js [players=50] [seconds=30] [binary|legacy]');
   const players = positiveInteger(args[0], 50, 'Players', MAX_PLAYERS);
   const seconds = positiveInteger(args[1], 30, 'Duration', MAX_SECONDS);
+  const protocol = args[2] === undefined ? 'binary' : args[2].toLowerCase();
+  if (protocol !== 'binary' && protocol !== 'legacy')
+    throw new Error('Protocol must be "binary" or "legacy"');
   const target = new URL(process.env.PIXEL_BATTLE_URL || DEFAULT_URL);
   const hostname = target.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (target.protocol !== 'ws:' && target.protocol !== 'wss:')
@@ -39,7 +44,7 @@ function readOptions() {
     throw new Error('For safety, the load test only connects to localhost or a loopback IP');
   if (target.username || target.password)
     throw new Error('Credentials are not supported in PIXEL_BATTLE_URL');
-  return { players, seconds, target: target.toString() };
+  return { players, seconds, protocol, target: target.toString() };
 }
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
@@ -61,6 +66,15 @@ function createMetrics() {
     connectionsFailed: 0,
     disconnections: 0,
     unexpectedDisconnections: 0,
+    binaryNegotiationsSucceeded: 0,
+    binaryNegotiationsFailed: 0,
+    binaryNegotiationFailureDetails: [],
+    binaryClientsWithoutBinaryUpdates: 0,
+    pixelUpdatesBinary: 0,
+    pixelUpdatesJson: 0,
+    binaryClientJsonPixelUpdates: 0,
+    unnegotiatedBinaryPixelUpdates: 0,
+    invalidBinaryFrames: 0,
     actionsSent: 0,
     actionsAccepted: 0,
     actionsRejected: 0,
@@ -73,7 +87,7 @@ function createMetrics() {
   };
 }
 
-function createClient(index, target, metrics, runState) {
+function createClient(index, target, metrics, runState, protocol) {
   let resolveReady, resolveClosed;
   const client = {
     index,
@@ -83,9 +97,16 @@ function createClient(index, target, metrics, runState) {
     size: 128,
     initialized: false,
     failed: false,
+    readyResolved: false,
+    binaryRequested: protocol === 'binary',
+    binaryNegotiated: false,
+    negotiationFailed: false,
+    binaryPixelUpdates: 0,
+    jsonPixelUpdates: 0,
     pendingAction: null,
     actionTimer: null,
     responseTimer: null,
+    negotiationTimer: null,
     ready: new Promise(resolve => { resolveReady = resolve; }),
     closed: new Promise(resolve => { resolveClosed = resolve; }),
   };
@@ -93,11 +114,29 @@ function createClient(index, target, metrics, runState) {
   const ws = new WebSocket(target);
   client.ws = ws;
 
+  function resolveWhenReady() {
+    if (client.readyResolved) return;
+    if (!client.failed && (!client.initialized ||
+        (client.binaryRequested && !client.binaryNegotiated && !client.negotiationFailed))) return;
+    client.readyResolved = true;
+    resolveReady();
+  }
+
+  function failBinaryNegotiation(reason) {
+    if (!client.binaryRequested || client.binaryNegotiated || client.negotiationFailed) return;
+    client.negotiationFailed = true;
+    metrics.binaryNegotiationsFailed++;
+    metrics.binaryNegotiationFailureDetails.push({ client: `LoadBot${index}`, reason });
+    clearTimeout(client.negotiationTimer);
+    resolveWhenReady();
+  }
+
   function failBeforeInit() {
     if (client.initialized || client.failed) return;
     client.failed = true;
     metrics.connectionsFailed++;
-    resolveReady();
+    failBinaryNegotiation('connection failed before init/confirmation');
+    resolveWhenReady();
   }
 
   ws.on('open', () => {
@@ -111,6 +150,7 @@ function createClient(index, target, metrics, runState) {
       name: `LoadBot${index}`,
       team: client.team,
       teamChoice: client.team,
+      ...(client.binaryRequested ? { pxBinary: 1 } : {}),
     }), (error) => {
       if (error) failBeforeInit();
     });
@@ -123,11 +163,34 @@ function createClient(index, target, metrics, runState) {
     }
   }, CONNECT_TIMEOUT_MS);
 
-  ws.on('message', (data) => {
+  ws.on('message', (data, isBinary) => {
     let message;
-    try { message = JSON.parse(data); }
-    catch (_) { return; }
+    if (isBinary) {
+      try { message = PxCodec.decode(data, client.size * client.size); }
+      catch (_) {
+        metrics.invalidBinaryFrames++;
+        return;
+      }
+    } else {
+      try { message = JSON.parse(data.toString()); }
+      catch (_) { return; }
+    }
     if (!message || typeof message !== 'object') return;
+
+    if (message.t === 'pxBinary') {
+      if (!client.binaryRequested) return;
+      if (message.version !== 1) {
+        failBinaryNegotiation(`server confirmed unsupported version ${String(message.version)}`);
+        return;
+      }
+      if (!client.binaryNegotiated) {
+        client.binaryNegotiated = true;
+        metrics.binaryNegotiationsSucceeded++;
+        clearTimeout(client.negotiationTimer);
+        resolveWhenReady();
+      }
+      return;
+    }
 
     if (message.t === 'init' && !client.initialized && !client.failed) {
       client.initialized = true;
@@ -135,11 +198,25 @@ function createClient(index, target, metrics, runState) {
       clearTimeout(connectTimer);
       metrics.connectionsSucceeded++;
       recordTiming(metrics.connectionTimes, performance.now() - connectStarted);
-      resolveReady();
+      if (client.binaryRequested && !client.binaryNegotiated && !client.negotiationFailed) {
+        client.negotiationTimer = setTimeout(() => {
+          failBinaryNegotiation('timed out waiting for pxBinary version 1 confirmation');
+        }, NEGOTIATION_TIMEOUT_MS);
+      }
+      resolveWhenReady();
       return;
     }
 
     if (message.t === 'px' && Number.isFinite(message.ts)) {
+      if (isBinary) {
+        metrics.pixelUpdatesBinary++;
+        client.binaryPixelUpdates++;
+        if (!client.binaryNegotiated) metrics.unnegotiatedBinaryPixelUpdates++;
+      } else {
+        metrics.pixelUpdatesJson++;
+        client.jsonPixelUpdates++;
+        if (client.binaryNegotiated) metrics.binaryClientJsonPixelUpdates++;
+      }
       const delay = Date.now() - message.ts;
       if (delay >= 0) recordTiming(metrics.broadcastTimes, delay);
     }
@@ -161,15 +238,18 @@ function createClient(index, target, metrics, runState) {
 
   ws.on('error', () => {
     failBeforeInit();
+    failBinaryNegotiation('connection error before confirmation');
   });
 
   ws.on('close', () => {
     clearTimeout(connectTimer);
     clearTimeout(client.actionTimer);
     clearTimeout(client.responseTimer);
+    clearTimeout(client.negotiationTimer);
     metrics.disconnections++;
     if (client.initialized && runState.running && !runState.stopping)
       metrics.unexpectedDisconnections++;
+    failBinaryNegotiation('connection closed before confirmation');
     failBeforeInit();
     resolveClosed();
   });
@@ -179,6 +259,7 @@ function createClient(index, target, metrics, runState) {
 
 function scheduleAction(client, delay, metrics, runState) {
   if (!runState.running || !client.initialized || client.ws.readyState !== WebSocket.OPEN ||
+      (client.binaryRequested && !client.binaryNegotiated) ||
       client.pendingAction || client.actionTimer) return;
   client.actionTimer = setTimeout(() => {
     client.actionTimer = null;
@@ -269,11 +350,32 @@ async function closeClients(clients, runState) {
   }
 }
 
-function printSummary(options, metrics) {
+function printSummary(options, metrics, clients) {
   console.log('\n=== Pixel Battle WebSocket load test ===');
   console.log(`target: ${options.target}`);
-  console.log(`duration: ${options.seconds}s   requested players: ${options.players}`);
+  console.log(`duration: ${options.seconds}s   requested players: ${options.players}   protocol: ${options.protocol}`);
   console.log(`connections: ${metrics.connectionsSucceeded} successful, ${metrics.connectionsFailed} failed`);
+  if (options.protocol === 'binary') {
+    console.log(`binary negotiation: ${metrics.binaryNegotiationsSucceeded} confirmed, ${metrics.binaryNegotiationsFailed} failed`);
+    if (metrics.binaryNegotiationFailureDetails.length) {
+      const failures = metrics.binaryNegotiationFailureDetails.slice(0, 5)
+        .map(item => `${item.client}: ${item.reason}`).join('; ');
+      const remaining = metrics.binaryNegotiationFailureDetails.length - 5;
+      console.log(`negotiation failure details: ${failures}${remaining > 0 ? `; and ${remaining} more` : ''}`);
+    }
+  } else console.log('binary negotiation: not requested (legacy JSON mode)');
+  console.log(`pixel updates: ${metrics.pixelUpdatesBinary} binary frames, ${metrics.pixelUpdatesJson} JSON messages`);
+  console.log(`binary protocol checks: ${metrics.invalidBinaryFrames} malformed binary frames, ` +
+    `${metrics.unnegotiatedBinaryPixelUpdates} unnegotiated binary px updates, ` +
+    `${metrics.binaryClientJsonPixelUpdates} JSON px updates to negotiated clients`);
+  if (options.protocol === 'binary') {
+    const negotiated = clients.filter(client => client.binaryNegotiated);
+    const missingUpdates = negotiated.filter(client => client.binaryPixelUpdates === 0);
+    metrics.binaryClientsWithoutBinaryUpdates = missingUpdates.length;
+    console.log(`binary px delivery: ${negotiated.length - missingUpdates.length}/${negotiated.length} negotiated clients received binary px updates`);
+    if (missingUpdates.length)
+      console.log(`clients without binary px updates: ${missingUpdates.map(client => `LoadBot${client.index}`).join(', ')}`);
+  }
   console.log(`actions: ${metrics.actionsSent} sent, ${metrics.actionsAccepted} accepted, ${metrics.actionsRejected} rejected, ` +
     `${metrics.actionTimeouts} timed out, ${metrics.sendErrors} send errors, ${metrics.actionsPendingAtShutdown} awaiting response at shutdown`);
   console.log(`disconnections: ${metrics.disconnections} total, ${metrics.unexpectedDisconnections} unexpected during test`);
@@ -290,7 +392,7 @@ async function main() {
   console.log('Drawing actions will be written to the target server; prefer an isolated local DATA_DIR.');
 
   const clients = Array.from({ length: options.players },
-    (_, i) => createClient(i, options.target, metrics, runState));
+    (_, i) => createClient(i, options.target, metrics, runState, options.protocol));
   await Promise.all(clients.map(client => client.ready));
 
   if (metrics.connectionsSucceeded > 0) {
@@ -304,8 +406,13 @@ async function main() {
   while (clients.some(client => client.pendingAction) && Date.now() < drainUntil) await sleep(20);
   metrics.actionsPendingAtShutdown = clients.filter(client => client.pendingAction).length;
   await closeClients(clients, runState);
-  printSummary(options, metrics);
-  if (metrics.connectionsSucceeded === 0) process.exitCode = 1;
+  printSummary(options, metrics, clients);
+  const binaryCheckFailed = options.protocol === 'binary' &&
+    (metrics.binaryNegotiationsFailed > 0 || metrics.invalidBinaryFrames > 0 ||
+      metrics.unnegotiatedBinaryPixelUpdates > 0 || metrics.binaryClientJsonPixelUpdates > 0 ||
+      metrics.binaryNegotiationsSucceeded !== metrics.connectionsSucceeded ||
+      metrics.binaryPixelUpdates === 0 || metrics.binaryClientsWithoutBinaryUpdates > 0);
+  if (metrics.connectionsSucceeded === 0 || binaryCheckFailed) process.exitCode = 1;
 }
 
 main().catch((error) => {
