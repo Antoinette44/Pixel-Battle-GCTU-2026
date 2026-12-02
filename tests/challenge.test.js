@@ -79,7 +79,7 @@ const recount = (owners) => P.TEAMS.map(t => owners.filter(team => team === t.id
     assert.deepStrictEqual(g.init.scores, count); assert.deepStrictEqual(count, [0, 2, 0, 0]);
     ok('Blue palette-colour pixels remain Blue-owned; scoreboard matches an ownership recount');
     await sleep(5200);
-    const end = await a.next('ch', m => m.state === 'ended'); assert.deepStrictEqual(end.final, [0, 2, 0, 0]); assert.deepStrictEqual(end.winners, [1]);
+    const end = await a2.next('ch', m => m.state === 'ended'); assert.deepStrictEqual(end.final, [0, 2, 0, 0]); assert.deepStrictEqual(end.winners, [1]);
     ok('timer ended on the server; final ownership scores ' + end.final + ', winner = team ' + end.winners[0] + ' (Blue)');
     await sleep(250);
     b.act({ tool: 'pen', pts: [[90, 10]], c: blue, f: 0 }); assert.match((await b.next('rej')).reason, /over/); ok('drawing is refused after the end');

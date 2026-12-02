@@ -32,6 +32,7 @@ function client(name, team, options = {}) {
     const ws = new WebSocket('ws://localhost:' + PORT), c = { ws, msgs: [], grid: null, scores: null, teams: null };
     ws.on('open', () => ws.send(JSON.stringify({
       t: 'hello', id: options.id || 'testid-' + name + '-' + Math.random().toString(16).slice(2), name, team,
+      ...(options.resume ? { resume: true } : {}),
       ...(options.teamChoice === undefined ? {} : { teamChoice: options.teamChoice }),
     })));
     ws.on('message', (d) => {
@@ -50,6 +51,22 @@ function client(name, team, options = {}) {
     });
     c.next = async (t) => { for (let i = 0; i < 100; i++) { const k = c.msgs.findIndex(m => m.t === t); if (k >= 0) return c.msgs.splice(k, 1)[0]; await sleep(20); } throw new Error('timeout waiting for ' + t); };
     c.send = (o) => ws.send(JSON.stringify(o));
+  });
+}
+const closeClient = (c) => new Promise((resolve) => {
+  if (c.ws.readyState === WebSocket.CLOSED) return resolve();
+  c.ws.once('close', resolve);
+  c.ws.close();
+});
+function attemptResume(id) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket('ws://localhost:' + PORT);
+    let reply = null;
+    const timeout = setTimeout(() => { ws.terminate(); reject(new Error('timeout waiting for resume rejection')); }, 2000);
+    ws.on('open', () => ws.send(JSON.stringify({ t: 'hello', id, name: 'Returning', team: 0, resume: true })));
+    ws.on('message', data => { reply = JSON.parse(data); });
+    ws.once('close', code => { clearTimeout(timeout); resolve({ reply, code }); });
+    ws.on('error', reject);
   });
 }
 const recount = (owners) => P.TEAMS.map(t => owners.filter(team => team === t.id).length);
@@ -106,8 +123,54 @@ const recount = (owners) => P.TEAMS.map(t => owners.filter(team => team === t.id
     selected.ws.close();
     const reconnect = await client('Picker', 0, { id: teamChoiceId });
     assert.strictEqual(reconnect.init.team, 1, 'subsequent reconnects keep the newly selected team');
-    reconnect.ws.close();
+    await closeClient(reconnect);
     console.log('  ok  explicit join team choice updates server state and persists on reconnect');
+
+    const unknownResume = await attemptResume('unknown-player-session-123');
+    assert.deepStrictEqual(unknownResume.reply, { t: 'session', ok: false });
+    assert.strictEqual(unknownResume.code, 1008);
+    console.log('  ok  unknown saved identities are rejected instead of silently creating a session');
+
+    const sessionId = 'refresh-session-test-001';
+    const firstSession = await client('Returning', 3, { id: sessionId, teamChoice: 3 });
+    const initialState = firstSession.init;
+    await closeClient(firstSession);
+    const restoredSession = await client('Returning', 0, { id: sessionId, resume: true });
+    assert.strictEqual(restoredSession.init.team, 3);
+    assert.strictEqual(restoredSession.init.online, 1);
+    assert.strictEqual(restoredSession.init.actions, initialState.actions);
+    assert.strictEqual(restoredSession.init.grid, initialState.grid);
+    assert.deepStrictEqual(restoredSession.init.scores, initialState.scores);
+    console.log('  ok  refresh-style reconnect restores team and game state without an extra player');
+    const replacedConnection = new Promise(resolve => restoredSession.ws.once('close', resolve));
+    const activeSession = await client('Returning', 0, { id: sessionId, resume: true });
+    assert.strictEqual(await replacedConnection, 4001);
+    assert.strictEqual(activeSession.init.online, 1, 'a resumed identity has only one active connection');
+    console.log('  ok  an overlapping refresh replaces the old socket without duplicating the player');
+    activeSession.send({ t: 'leave' });
+    await activeSession.next('left');
+    await closeClient(activeSession);
+    const leftSession = await attemptResume(sessionId);
+    assert.deepStrictEqual(leftSession.reply, { t: 'session', ok: false });
+    const rejoined = await client('Returning', 0, { id: sessionId, teamChoice: 2 });
+    assert.strictEqual(rejoined.init.team, 2, 'a player who left can join again with a fresh team choice');
+    await closeClient(rejoined);
+    console.log('  ok  explicit leave invalidates restoration and permits a fresh join');
+
+    const multiAId = 'multi-refresh-player-a-001';
+    const multiBId = 'multi-refresh-player-b-001';
+    const multiA = await client('Player A', 0, { id: multiAId, teamChoice: 0 });
+    const multiB = await client('Player B', 1, { id: multiBId, teamChoice: 1 });
+    await closeClient(multiA);
+    await closeClient(multiB);
+    const multiARestored = await client('Player A', 0, { id: multiAId, resume: true });
+    const multiBRestored = await client('Player B', 1, { id: multiBId, resume: true });
+    assert.strictEqual(multiARestored.init.team, 0);
+    assert.strictEqual(multiBRestored.init.team, 1);
+    assert.strictEqual(multiBRestored.init.online, 2);
+    await closeClient(multiARestored);
+    await closeClient(multiBRestored);
+    console.log('  ok  multiple players refresh and retain distinct identities and teams');
 
     const a = await client('Ann', 0), b = await client('Ben', 1);
     const paletteColour = 3;

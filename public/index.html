@@ -82,10 +82,11 @@
 <header>
   <div class="brand">Pixel Battle</div>
   <div class="hstat"><span id="dot" class="dot off"></span><span id="statusTxt">connecting</span></div>
-  <div class="hstat">Players: <b id="online">0</b></div>
-  <div class="hstat">Actions: <b id="actions">0</b></div>
+  <div class="hstat stat-panel">Players: <b id="online">0</b></div>
+  <div class="hstat stat-panel">Actions: <b id="actions">0</b></div>
   <div class="hstat">Time: <b id="timerHead">--:--</b></div>
   <button id="helpBtn" type="button" aria-label="Restart the tutorial">Help / Tutorial</button>
+  <button id="leaveBtn" class="hidden" type="button">Leave game</button>
   <nav><a href="lab.html" target="_blank">Algorithm lab</a></nav>
 </header>
 
@@ -127,6 +128,17 @@
       </div>
       <!-- pixel grid + zone dividers: a screen-space overlay drawn with our own pixel writes; it is never part of the frame buffer -->
       <canvas id="gridc" aria-hidden="true"></canvas>
+    </div>
+    <div id="minimapWrap">
+      <div id="minimapHeader">
+        <div class="minimapTitle">
+          <strong>Mini-map</strong>
+          <span class="minimapLive"><i aria-hidden="true"></i>LIVE</span>
+        </div>
+        <span>Click or drag to navigate</span>
+      </div>
+      <canvas id="minimap" width="160" height="160"
+        aria-label="Mini-map showing the entire game board"></canvas>
     </div>
     <!-- zoom bar sits UNDER the viewport so it never covers board pixels -->
     <div id="hud">

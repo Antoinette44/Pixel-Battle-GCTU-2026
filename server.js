@@ -40,6 +40,7 @@ const nextAllowed = new Map();                  // player id -> time the next ac
 const nextUndo = new Map();                     // player id -> time the next undo is allowed (anti-spam)
 const UNDO_GAP_MS = 500;
 const teamOf = new Map();                       // player id -> team (the team stays with the player's session)
+const playerSockets = new Map();                 // player id -> its single active WebSocket
 
 /* ---------------- challenge timer (server-controlled) ----------------
    The server owns the clock. It uses a monotonic timer (not the wall clock) and sends clients only the REMAINING time,
@@ -356,7 +357,7 @@ const broadcast = (obj) => {
     else c.send(s);
   }
 };
-const onlineCount = () => { let n = 0; for (const c of wss.clients) if (c.player && c.readyState === 1) n++; return n; };
+const onlineCount = () => playerSockets.size;
 
 function sendInit(ws) {
   const wait = Math.max(0, (nextAllowed.get(ws.player.id) || 0) - Date.now());
@@ -441,6 +442,10 @@ wss.on('connection', (ws, req) => {
     try { m = JSON.parse(data); }
     catch (_) { ws.close(1003, 'Messages must be valid JSON'); return; }
     if (!m || typeof m !== 'object' || Array.isArray(m)) { ws.close(1008, 'Invalid message'); return; }
+    if (ws.player && playerSockets.get(ws.player.id) !== ws) {
+      ws.close(4001, 'Player session resumed in another connection');
+      return;
+    }
 
     if (m.t === 'watch') {
       ws.hostWatch = false;
@@ -460,16 +465,35 @@ wss.on('connection', (ws, req) => {
       if (typeof m.id !== 'string' || !/^[\w-]{8,64}$/.test(m.id)) { ws.close(1008, 'Invalid player identity'); return; }
       const asked = Number.isInteger(m.team) && m.team >= 0 && m.team < P.TEAMS.length ? m.team : 0;
       const remembered = teamOf.has(m.id);
+      if (m.resume === true && !remembered) {
+        send(ws, { t: 'session', ok: false });
+        ws.close(1008, 'Player session is no longer available');
+        return;
+      }
+      const current = playerSockets.get(m.id);
+      if (current && current !== ws) current.close(4001, 'Player session resumed in another connection');
       const selected = Number.isInteger(m.teamChoice) && m.teamChoice >= 0 && m.teamChoice < P.TEAMS.length;
       const team = ch.state === 'running' && remembered ? teamOf.get(m.id) :
         selected ? m.teamChoice : remembered ? teamOf.get(m.id) : asked;
       teamOf.set(m.id, team);
       ws.player = { id: m.id, name: cleanName(m.name), team };
+      playerSockets.set(m.id, ws);
       sendInit(ws);
       broadcast({ t: 'online', n: onlineCount() });
       return;
     }
     if (!ws.player) return;
+
+    if (m.t === 'leave') {
+      const id = ws.player.id;
+      teamOf.delete(id);
+      if (playerSockets.get(id) === ws) playerSockets.delete(id);
+      ws.player = null;
+      send(ws, { t: 'left' });
+      broadcast({ t: 'online', n: onlineCount() });
+      ws.close(1000, 'Player left');
+      return;
+    }
 
     if (m.t === 'admin') {
       if (!isAdmin(m.key, req)) return send(ws, { t: 'adm', ok: false, msg: 'Host key required' });
@@ -622,7 +646,10 @@ wss.on('connection', (ws, req) => {
   ws.on('close', () => {
     ws.hostWatch = false;
     ws.hostWatchKey = null;
-    if (ws.player) broadcast({ t: 'online', n: onlineCount() });
+    if (ws.player && playerSockets.get(ws.player.id) === ws) {
+      playerSockets.delete(ws.player.id);
+      broadcast({ t: 'online', n: onlineCount() });
+    }
   });
   ws.on('error', (error) => console.warn('WebSocket error:', error.message));
 });

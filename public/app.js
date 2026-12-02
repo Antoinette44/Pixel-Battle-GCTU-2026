@@ -37,6 +37,9 @@
   let undoLeft = 0;                       // how many of MY drawings can still be undone (server tells us)
   let redoLeft = 0;                       // how many of MY undone drawings can be restored
   let pendingTeamChoice = null;
+  const savedJoinState = store.get('pb_joined', null);
+  let restoringSession = savedJoinState === '1' || (savedJoinState === null && store.get('pb_name', null) !== null);
+  let joinedSession = false, reconnectEnabled = false, leaveRequested = false;
   let pid = store.get('pb_id', '');
   if (!/^[\w-]{8,64}$/.test(pid)) {
     pid = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('');
@@ -45,6 +48,9 @@
 
   const baseCtx = $('base').getContext('2d');
   const prevCtx = $('prev').getContext('2d');
+  const minimap = $('minimap'), minimapCtx = minimap.getContext('2d');
+  const minimapImg = minimapCtx.createImageData(minimap.width, minimap.height);
+  let minimapQueued = false;
   let baseImg = baseCtx.createImageData(SIZE, SIZE);
   let prevImg = prevCtx.createImageData(SIZE, SIZE);
 
@@ -57,6 +63,7 @@
   function renderAll() {
     for (let i = 0; i < fb.data.length; i++) paintIndex(i, fb.data[i]);
     baseCtx.putImageData(baseImg, 0, 0);
+    requestMinimap();
   }
   function setSize(n) {
     SIZE = n;
@@ -125,6 +132,49 @@
   }
   const requestGrid = () => { if (!gridQueued) { gridQueued = true; requestAnimationFrame(drawGrid); } };
 
+  /* ---------------- mini-map: shared frame buffer + visible viewport ---------------- */
+  function drawMinimap() {
+    minimapQueued = false;
+    const width = minimap.width, height = minimap.height;
+    for (let y = 0; y < height; y++) {
+      const by = Math.min(SIZE - 1, Math.floor(y / height * SIZE));
+      for (let x = 0; x < width; x++) {
+        const bx = Math.min(SIZE - 1, Math.floor(x / width * SIZE));
+        plotRGBA(minimapImg, x, y, COLOURS[fb.data[by * SIZE + bx]].rgb, 255);
+      }
+    }
+
+    const stageRect = stage.getBoundingClientRect();
+    const worldRect = world.getBoundingClientRect();
+    if (worldRect.width > 0 && worldRect.height > 0) {
+      const left = stageRect.left + stage.clientLeft;
+      const top = stageRect.top + stage.clientTop;
+      const x0 = Math.max(0, Math.min(width, (left - worldRect.left) / worldRect.width * width));
+      const y0 = Math.max(0, Math.min(height, (top - worldRect.top) / worldRect.height * height));
+      const x1 = Math.max(0, Math.min(width, (left + stage.clientWidth - worldRect.left) / worldRect.width * width));
+      const y1 = Math.max(0, Math.min(height, (top + stage.clientHeight - worldRect.top) / worldRect.height * height));
+      const xStart = Math.max(0, Math.floor(x0)), xEnd = Math.min(width - 1, Math.ceil(x1) - 1);
+      const yStart = Math.max(0, Math.floor(y0)), yEnd = Math.min(height - 1, Math.ceil(y1) - 1);
+      const edge = (x, y, rgb) => {
+        if (x >= 0 && x < width && y >= 0 && y < height) plotRGBA(minimapImg, x, y, rgb, 255);
+      };
+      if (xStart <= xEnd && yStart <= yEnd) {
+        for (let x = xStart; x <= xEnd; x++) {
+          edge(x, yStart, [45, 56, 63]); edge(x, yEnd, [45, 56, 63]);
+          edge(x, yStart + 1, [229, 231, 235]); edge(x, yEnd - 1, [229, 231, 235]);
+        }
+        for (let y = yStart; y <= yEnd; y++) {
+          edge(xStart, y, [45, 56, 63]); edge(xEnd, y, [45, 56, 63]);
+          edge(xStart + 1, y, [229, 231, 235]); edge(xEnd - 1, y, [229, 231, 235]);
+        }
+      }
+    }
+    minimapCtx.putImageData(minimapImg, 0, 0);
+  }
+  const requestMinimap = () => {
+    if (!minimapQueued) { minimapQueued = true; requestAnimationFrame(drawMinimap); }
+  };
+
   /* ---------------- viewport: zoom + pan ----------------
      #stage is the fixed-size viewport (overflow:hidden, so zooming never changes the page layout).
      #world is always SIZE x SIZE CSS px and is only ever moved/scaled with ONE uniform transform,
@@ -172,6 +222,7 @@
     $('zpct').title = '1 board pixel = ' + z.toFixed(2) + ' screen px';
     $('zin').disabled = z >= MAX_Z - 1e-6;
     $('zout').disabled = z <= minZ + 1e-6;
+    requestMinimap();
   };
   function fitView() {
     computeFit();
@@ -211,7 +262,28 @@
   }
   if (window.ResizeObserver) new ResizeObserver(onViewportResize).observe(stage);
   else window.addEventListener('resize', onViewportResize);
-  stage.addEventListener('scroll', () => { tx = stage.scrollLeft; ty = stage.scrollTop; requestGrid(); }, { passive: true });
+  stage.addEventListener('scroll', () => { tx = stage.scrollLeft; ty = stage.scrollTop; requestGrid(); requestMinimap(); }, { passive: true });
+  const navigateFromMinimap = (e) => {
+    const rect = minimap.getBoundingClientRect();
+    const bx = (e.clientX - rect.left) / rect.width * SIZE;
+    const by = (e.clientY - rect.top) / rect.height * SIZE;
+    const { w, h } = viewSize();
+    applyView({ bx: Math.max(0, Math.min(SIZE, bx)), by: Math.max(0, Math.min(SIZE, by)), cx: w / 2, cy: h / 2 });
+  };
+  minimap.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    minimap.setPointerCapture(e.pointerId);
+    navigateFromMinimap(e);
+  });
+  minimap.addEventListener('pointermove', (e) => {
+    if (minimap.hasPointerCapture(e.pointerId)) navigateFromMinimap(e);
+  });
+  minimap.addEventListener('pointerup', (e) => {
+    if (minimap.hasPointerCapture(e.pointerId)) minimap.releasePointerCapture(e.pointerId);
+  });
+  minimap.addEventListener('pointercancel', (e) => {
+    if (minimap.hasPointerCapture(e.pointerId)) minimap.releasePointerCapture(e.pointerId);
+  });
   stage.addEventListener('wheel', (e) => {
     e.preventDefault();
     const r = stage.getBoundingClientRect();
@@ -276,7 +348,7 @@
         stage.scrollLeft -= e.clientX - p.x;
         stage.scrollTop -= e.clientY - p.y;
         tx = stage.scrollLeft; ty = stage.scrollTop;
-        requestGrid();
+        requestGrid(); requestMinimap();
         hoverAt(e.clientX, e.clientY);
       }
       p.x = e.clientX; p.y = e.clientY;
@@ -548,32 +620,88 @@
   }, 100);
 
   /* ---------------- networking ---------------- */
-  function setStatus(on, txt) { connected = on; $('dot').className = 'dot' + (on ? '' : ' off'); $('statusTxt').textContent = txt; refreshButtons(); }
+  function setStatus(on, txt) {
+    connected = on; $('dot').className = 'dot' + (on ? '' : ' off'); $('statusTxt').textContent = txt;
+    $('leaveBtn').disabled = !on;
+    refreshButtons();
+  }
   function connect() {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    ws = new WebSocket(`${proto}://${location.host}`);
-    ws.onopen = () => {
+    const socket = new WebSocket(`${proto}://${location.host}`);
+    ws = socket;
+    socket.onopen = () => {
       retry = 500;
-      ws.send(JSON.stringify({
+      socket.send(JSON.stringify({
         t: 'hello', id: pid, name: store.get('pb_name', 'Player'), team: myTeam,
+        resume: restoringSession || joinedSession,
         ...(pendingTeamChoice === null ? {} : { teamChoice: pendingTeamChoice }),
       }));
       if (isHostView() && $('hostKey').value) {
-        ws.send(JSON.stringify({ t: 'watch', key: $('hostKey').value }));
+        socket.send(JSON.stringify({ t: 'watch', key: $('hostKey').value }));
       }
     };
-    ws.onclose = () => {
+    socket.onclose = (event) => {
+      if (ws !== socket) return;
       hostWatchAuthorized = false;
       hostHouseScores = null;
       renderHostHouseScores();
-      setStatus(false, 'reconnecting...');
-      setTimeout(connect, retry);
+      if (event.code === 4001) {
+        reconnectEnabled = false;
+        joinedSession = false;
+        restoringSession = false;
+        $('join').classList.remove('hidden');
+        $('leaveBtn').classList.add('hidden');
+        $('joinBtn').disabled = false;
+        showStep(0);
+        setStatus(false, 'session active elsewhere');
+        return;
+      }
+      if (!reconnectEnabled) {
+        if (leaveRequested) {
+          leaveRequested = false;
+          joinedSession = false;
+          restoringSession = false;
+          $('join').classList.remove('hidden');
+          $('leaveBtn').classList.add('hidden');
+          $('joinBtn').disabled = false;
+          showStep(0);
+        }
+        setStatus(false, 'not joined');
+        return;
+      }
+      setStatus(false, joinedSession || restoringSession ? 'reconnecting...' : 'connecting...');
+      const delay = retry;
       retry = Math.min(retry * 2, 5000);
+      setTimeout(() => { if (reconnectEnabled && ws === socket) connect(); }, delay);
     };
-    ws.onerror = () => {};
-    ws.onmessage = (ev) => {
+    socket.onerror = () => {};
+    socket.onmessage = (ev) => {
+      if (ws !== socket) return;
       const m = JSON.parse(ev.data);
-      if (m.t === 'init') {
+      if (m.t === 'session' && !m.ok) {
+        reconnectEnabled = false;
+        restoringSession = false;
+        joinedSession = false;
+        leaveRequested = false;
+        store.set('pb_joined', '0');
+        $('join').classList.remove('hidden');
+        $('leaveBtn').classList.add('hidden');
+        $('joinBtn').disabled = false;
+        showStep(0);
+        setStatus(false, 'session expired');
+      } else if (m.t === 'left') {
+        reconnectEnabled = false;
+        restoringSession = false;
+        joinedSession = false;
+        leaveRequested = false;
+        store.set('pb_joined', '0');
+        $('join').classList.remove('hidden');
+        $('leaveBtn').classList.add('hidden');
+        $('joinBtn').disabled = false;
+        showStep(0);
+        setStatus(false, 'not joined');
+      } else if (m.t === 'init') {
+        const wasRestoring = restoringSession;
         if (m.size !== SIZE) setSize(m.size);
         for (let i = 0; i < m.grid.length; i++) fb.data[i] = parseInt(m.grid[i], 36);
         for (let i = 0; i < m.teams.length; i++) pixelTeams[i] = parseInt(m.teams[i], 36) - 1;
@@ -584,8 +712,17 @@
         zonesOn = m.zones !== false;
         if (Number.isInteger(m.team)) setMyTeam(m.team);                       // the server remembers my team
         pendingTeamChoice = null;
+        restoringSession = false;
+        joinedSession = true;
+        reconnectEnabled = true;
+        leaveRequested = false;
+        store.set('pb_joined', '1');
+        $('join').classList.add('hidden');
+        $('leaveBtn').classList.remove('hidden');
+        $('joinBtn').disabled = false;
         applyChallenge(m.ch);
-        setStatus(true, 'live'); updatePreview(); maybeStartTour();
+        setStatus(true, 'live'); updatePreview();
+        if (!wasRestoring) maybeStartTour();
       } else if (m.t === 'px') {
         m.idx.forEach((i, k) => {
           const col = m.cols ? m.cols[k] : m.c;
@@ -593,6 +730,7 @@
           pixelTeams[i] = m.teams[k];
         });
         baseCtx.putImageData(baseImg, 0, 0);
+        requestMinimap();
         if (Array.isArray(m.sc)) { scores = m.sc; renderScores(); }
         $('actions').textContent = m.n + 1;
         if (pts.length) updatePreview();
@@ -963,13 +1101,24 @@
     };
   }
   $('joinBtn').onclick = () => {
+    if (reconnectEnabled) return;
     store.set('pb_name', $('nameIn').value.trim() || 'Player');
     store.set('pb_team', myTeam);
-    $('join').classList.add('hidden');
+    $('joinBtn').disabled = true;
+    reconnectEnabled = true;
+    leaveRequested = false;
     $('teamSel').value = myTeam;
     colour = TEAMS[myTeam].colour; selectColour(colour); renderScores();
     fitView(); connect();
     toast(`You are on the ${TEAM_WORD[myTeam]} team. Good luck!`);
+  };
+  $('leaveBtn').onclick = () => {
+    if (!connected || !ws || ws.readyState !== WebSocket.OPEN) return toast('Wait until you are reconnected to leave the game');
+    leaveRequested = true;
+    reconnectEnabled = false;
+    store.set('pb_joined', '0');
+    $('leaveBtn').disabled = true;
+    ws.send(JSON.stringify({ t: 'leave' }));
   };
 
   /* ---------------- first-time onboarding ---------------- */
@@ -1043,5 +1192,10 @@
 
   buildTools(); buildPalette(); buildScoreboard(); buildJoin();
   selectTool(null); selectColour(TEAMS[myTeam].colour); fitView(); renderScores();
-  setSize(SIZE); renderAll(); setStatus(false, 'not joined');
+  setSize(SIZE); renderAll(); setStatus(false, restoringSession ? 'restoring session...' : 'not joined');
+  if (restoringSession) {
+    reconnectEnabled = true;
+    $('joinBtn').disabled = true;
+    connect();
+  }
 })();
