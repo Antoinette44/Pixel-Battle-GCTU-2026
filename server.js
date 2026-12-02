@@ -11,6 +11,7 @@ const crypto = require('crypto');
 const R = require('./public/raster.js');
 const B = require('./public/board.js');
 const P = require('./public/palette.js');
+const PxCodec = require('./public/px-codec.js');
 const House = require('./lib/house-evaluator.js');
 
 const PORT = process.env.PORT === undefined ? 4000 : Number(process.env.PORT);
@@ -357,6 +358,22 @@ const broadcast = (obj) => {
     else c.send(s);
   }
 };
+const broadcastPixelUpdate = (obj) => {
+  const json = JSON.stringify(obj);
+  let binary = null, encodingAttempted = false;
+  for (const c of wss.clients) if (c.readyState === 1 && c.player) {
+    if (c.bufferedAmount > 1024 * 1024) { c.terminate(); continue; }
+    if (c.pxBinary) {
+      if (!encodingAttempted) {
+        encodingAttempted = true;
+        try { binary = PxCodec.encode(obj); }
+        catch (error) { console.error('Could not encode pxb-v1 pixel update:', error.message); }
+      }
+      if (binary) c.send(binary, { binary: true });
+      else c.send(json);
+    } else c.send(json);
+  }
+};
 const onlineCount = () => playerSockets.size;
 
 function sendInit(ws) {
@@ -432,6 +449,7 @@ wss.on('connection', (ws, req) => {
   ws.player = null;
   ws.hostWatch = false;
   ws.hostWatchKey = null;
+  ws.pxBinary = false;
   ws.request = req;
   ws.alive = true;
   ws.lastSeq = 0;
@@ -478,7 +496,9 @@ wss.on('connection', (ws, req) => {
       teamOf.set(m.id, team);
       ws.player = { id: m.id, name: cleanName(m.name), team };
       playerSockets.set(m.id, ws);
+      ws.pxBinary = m.pxBinary === 1;
       sendInit(ws);
+      if (ws.pxBinary) send(ws, { t: 'pxBinary', version: 1 });
       broadcast({ t: 'online', n: onlineCount() });
       return;
     }
@@ -573,7 +593,7 @@ wss.on('connection', (ws, req) => {
         idx: res.changes.map(ch => ch[0]), teams: res.changes.map(ch => ch[4]) };
       if (a.tool === 'smooth') update.cols = res.changes.map(ch => ch[2]);
       if (ch.mode !== 'house') update.sc = scores;
-      broadcast(update);
+      broadcastPixelUpdate(update);
       if (ch.mode === 'house') {
         refreshHouseEvaluations();
         publishHouseEvaluations();
@@ -606,7 +626,7 @@ wss.on('connection', (ws, req) => {
       const update = { t: 'px', n, ts: now, p: entry.p, tm: entry.tm, tool: 'undo',
         idx: res.changes.map(ch => ch[0]), cols: res.changes.map(ch => ch[2]), teams: res.changes.map(ch => ch[4]) };
       if (ch.mode !== 'house') update.sc = scores;
-      broadcast(update);
+      broadcastPixelUpdate(update);
       if (ch.mode === 'house') {
         refreshHouseEvaluations();
         publishHouseEvaluations();
@@ -637,7 +657,7 @@ wss.on('connection', (ws, req) => {
       const update = { t: 'px', n, ts: now, p: entry.p, tm: entry.tm, tool: 'redo',
         idx: res.changes.map(ch => ch[0]), cols: res.changes.map(ch => ch[2]), teams: res.changes.map(ch => ch[4]) };
       if (ch.mode !== 'house') update.sc = scores;
-      broadcast(update);
+      broadcastPixelUpdate(update);
       if (ch.mode === 'house') {
         refreshHouseEvaluations();
         publishHouseEvaluations();

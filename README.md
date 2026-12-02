@@ -184,6 +184,10 @@ The Node.js server handles:
 
 The server is responsible for validating drawing actions and maintaining the authoritative game state.
 
+### Pixel Delta Transport
+
+Drawing, undo and redo changes remain one ordered `px` delta per accepted action. Clients that advertise `pxBinary: 1` receive these deltas in the versioned `pxb-v1` binary format; other clients continue to receive the existing JSON messages. Initial board snapshots, action logs, replay and challenge messages remain JSON. Both formats feed the same client update handler.
+
 ## 🚀 Running the Project Locally
 
 ### Prerequisites
@@ -254,10 +258,23 @@ Run the main test suite:
 npm test
 ```
 
-Run the local WebSocket load test with the default 50 players and 30 seconds, or pass custom values:
+Compare JSON and `pxb-v1` payload sizes and local encode/decode timings:
+
+```bash
+npm run benchmark:px
+```
+
+An optional positive iteration count can be passed to the benchmark script:
+
+```bash
+node scripts/benchmark-px-codec.js 500
+```
+
+Run the local WebSocket load test with the default 50 players and 30 seconds. It negotiates `pxb-v1` by default; append `legacy` to force JSON mode:
 
 ```bash
 node scripts/load-test.js 50 30
+node scripts/load-test.js 50 30 legacy
 ```
 
 The script only connects to loopback addresses and sends drawing actions. Use an isolated local server and `DATA_DIR` if you do not want to change an existing game's canvas or action log. Set `PIXEL_BATTLE_URL` to select a different localhost port.

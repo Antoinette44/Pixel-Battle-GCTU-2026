@@ -31,6 +31,7 @@
   let pixelTeams = new Int8Array(SIZE * SIZE).fill(-1);
   let tool = null, pts = [], colour = 16, myTeam = hasSavedTeam ? parsedTeam : 0;
   let readyAt = 0, cooldownMs = 5000, connected = false, seq = 0, ws = null, retry = 500, scores = TEAMS.map(() => 0);
+  let nextPixelActionN = null;
   let zonesOn = true;                   // server tells us whether team-zone restriction is enforced
   let ch = { state: 'idle', mode: 'battle', dur: 300000, endAt: 0, final: null, winners: [] };   // challenge state; endAt is on THIS browser's monotonic clock
   let houseScore = null, hostHouseScores = null, houseFinal = null, hostWatchAuthorized = false;
@@ -731,11 +732,14 @@
   function connect() {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     const socket = new WebSocket(`${proto}://${location.host}`);
+    socket.binaryType = 'arraybuffer';
     ws = socket;
+    let binaryNegotiated = false;
     socket.onopen = () => {
       retry = 500;
       socket.send(JSON.stringify({
         t: 'hello', id: pid, name: store.get('pb_name', 'Player'), team: myTeam,
+        pxBinary: 1,
         resume: restoringSession || joinedSession,
         ...(pendingTeamChoice === null ? {} : { teamChoice: pendingTeamChoice }),
       }));
@@ -781,8 +785,21 @@
     socket.onerror = () => {};
     socket.onmessage = (ev) => {
       if (ws !== socket) return;
-      const m = JSON.parse(ev.data);
-      if (m.t === 'session' && !m.ok) {
+      let m;
+      try {
+        if (typeof ev.data === 'string') m = JSON.parse(ev.data);
+        else {
+          if (!binaryNegotiated) throw new Error('Received binary data before pxb-v1 negotiation');
+          m = PxCodec.decode(ev.data, SIZE * SIZE);
+        }
+      } catch (error) {
+        console.error('Could not decode server message:', error.message);
+        socket.close(4002, 'Invalid server message');
+        return;
+      }
+      if (m.t === 'pxBinary') {
+        if (m.version === 1) binaryNegotiated = true;
+      } else if (m.t === 'session' && !m.ok) {
         reconnectEnabled = false;
         restoringSession = false;
         joinedSession = false;
@@ -809,6 +826,7 @@
         invalidateActivity();
         const wasRestoring = restoringSession;
         if (m.size !== SIZE) setSize(m.size);
+        nextPixelActionN = m.actions;
         for (let i = 0; i < m.grid.length; i++) fb.data[i] = parseInt(m.grid[i], 36);
         for (let i = 0; i < m.teams.length; i++) pixelTeams[i] = parseInt(m.teams[i], 36) - 1;
         renderAll();
@@ -831,6 +849,12 @@
         if (heatEnabled) loadActivityHistory();
         if (!wasRestoring) maybeStartTour();
       } else if (m.t === 'px') {
+        if (!Number.isSafeInteger(m.n) || m.n !== nextPixelActionN) {
+          console.error('Pixel update arrived out of order; reconnecting for a fresh snapshot');
+          socket.close(4002, 'Pixel update out of order');
+          return;
+        }
+        nextPixelActionN++;
         m.idx.forEach((i, k) => {
           const col = m.cols ? m.cols[k] : m.c;
           Raster.setPixel(fb, i % SIZE, (i / SIZE) | 0, col); paintIndex(i, col);
@@ -846,6 +870,7 @@
         $('online').textContent = m.n;
       } else if (m.t === 'reset') {
         invalidateActivity();
+        nextPixelActionN = null;
         // new battle: drop everything local that belonged to the old one (the 'init' that follows carries the blank canvas)
         pts = []; undoLeft = 0; redoLeft = 0; pixelTeams.fill(-1);      // (seq is NOT reset: the server rejects out-of-order sequence numbers)
         rpStop(); rp.log = []; rpReset(); rpDraw();
